@@ -1,0 +1,125 @@
+name: freemilk-cloud
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "keep the session alive for N minutes"
+        required: false
+        default: "280"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: runner info
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n machdep.cpu.brand_string || true
+
+      - name: install FreeMilk
+        run: |
+          set -x
+          curl -fL --retry 4 -o /tmp/FreeMilk.dmg https://updates.freemilk.ai/FreeMilk.dmg
+          ls -la /tmp/FreeMilk.dmg
+          hdiutil attach -nobrowse -quiet /tmp/FreeMilk.dmg
+          ls /Volumes
+          APP=$(find /Volumes -maxdepth 2 -name 'FreeMilk.app' -type d | head -1)
+          echo "APP=$APP"
+          cp -R "$APP" /Applications/
+          xattr -dr com.apple.quarantine /Applications/FreeMilk.app || true
+          hdiutil detach /Volumes/FreeMilk -quiet || true
+          ls -la /Applications/FreeMilk.app/Contents/MacOS/
+
+      - name: launch FreeMilk
+        run: |
+          open -a FreeMilk || open /Applications/FreeMilk.app
+          sleep 25
+          pgrep -fl FreeMilk || echo "FreeMilk not running"
+          screencapture -x /tmp/boot.png || echo "capture failed"
+          ls -la /tmp/boot.png || true
+
+      - name: devicecheck probe
+        run: |
+          cat > /tmp/dc.swift <<'SWIFT'
+          import DeviceCheck
+          print("DCDevice.isSupported =", DCDevice.current.isSupported)
+          SWIFT
+          swift /tmp/dc.swift 2>&1 || echo "swift probe failed"
+
+      - name: enable VNC
+        run: |
+          ARD=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
+          sudo $ARD -activate -configure -access -on -restart -agent -privs -all || true
+          sudo $ARD -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw milkvnc || true
+          sudo $ARD -configure -allowAccessFor -specifiedUsers || true
+          sudo $ARD -configure -users runner -access -on -privs -all || true
+          sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.ARDAgent.plist 2>/dev/null || true
+          sleep 4
+          sudo lsof -nP -iTCP:5900 -sTCP:LISTEN | head -5 || echo "5900 not listening"
+
+      - name: noVNC bridge
+        run: |
+          python3 -m pip install --quiet --break-system-packages websockify 2>/dev/null || python3 -m pip install --quiet websockify
+          mkdir -p /tmp/novnc
+          curl -fsSL -o /tmp/novnc.tgz https://github.com/novnc/noVNC/archive/refs/heads/master.tar.gz
+          tar xzf /tmp/novnc.tgz -C /tmp/novnc --strip-components=1
+          nohup websockify --web /tmp/novnc 6080 127.0.0.1:5900 > /tmp/ws.log 2>&1 &
+          sleep 5
+          curl -s -o /dev/null -w "novnc http %{http_code}\n" http://127.0.0.1:6080/vnc.html || true
+          tail -5 /tmp/ws.log || true
+
+      - name: public tunnel
+        run: |
+          set -x
+          curl -fSL -o /tmp/cf.tgz https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64.tgz
+          tar xzf /tmp/cf.tgz -C /tmp && chmod +x /tmp/cloudflared
+          /tmp/cloudflared --version
+          nohup /tmp/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 > /tmp/cf.log 2>&1 &
+          URL=""
+          for i in $(seq 1 40); do
+            sleep 5
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1)
+            if [ -n "$URL" ]; then break; fi
+          done
+          if [ -n "$URL" ]; then
+            echo "VNC_URL=$URL/vnc.html" | tee /tmp/url.txt
+            echo "PASSWORD=milkvnc" >> /tmp/url.txt
+          else
+            echo "TUNNEL_FAILED" | tee /tmp/url.txt
+          fi
+          tail -25 /tmp/cf.log || true
+
+      - name: publish url to issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BODY=$(cat /tmp/url.txt 2>/dev/null || echo "no url")
+          gh issue create --repo "${{ github.repository }}" --title "FreeMilk cloud session ${{ github.run_id }}" --body "$(printf '%s' "$BODY")" || echo "issue create failed"
+
+      - name: keep alive
+        run: |
+          echo "session open, password milkvnc"
+          for i in $(seq 1 200); do
+            sleep 60
+            date
+            pgrep -fl FreeMilk | head -3 || echo "FreeMilk gone"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence
+          path: |
+            /tmp/boot.png
+            /tmp/url.txt
+            /tmp/cf.log
+          if-no-files-found: warn
