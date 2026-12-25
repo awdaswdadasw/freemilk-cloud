@@ -58,13 +58,20 @@ jobs:
       - name: enable VNC
         run: |
           ARD=/System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart
+          sudo defaults write /Library/Preferences/com.apple.RemoteManagement VNCLegacyConnectionsEnabled -bool true || true
+          sudo defaults write /Library/Preferences/com.apple.RemoteManagement ScreenSharingReqPermEnabled -bool false || true
+          sudo defaults write /Library/Preferences/com.apple.RemoteManagement ARDCollectUsageData -bool false || true
+          sudo dscl . -passwd /Users/runner 'milkvnc' || echo "passwd failed"
+          sudo $ARD -deactivate || true
           sudo $ARD -activate -configure -access -on -restart -agent -privs -all || true
           sudo $ARD -configure -clientopts -setvnclegacy -vnclegacy yes -setvncpw -vncpw milkvnc || true
-          sudo $ARD -configure -allowAccessFor -specifiedUsers || true
+          sudo $ARD -configure -allowAccessFor -allUsers || true
           sudo $ARD -configure -users runner -access -on -privs -all || true
           sudo launchctl load -w /System/Library/LaunchDaemons/com.apple.ARDAgent.plist 2>/dev/null || true
-          sleep 4
+          sudo killall screensharingd 2>/dev/null || true
+          sleep 6
           sudo lsof -nP -iTCP:5900 -sTCP:LISTEN | head -5 || echo "5900 not listening"
+          sudo defaults read /Library/Preferences/com.apple.RemoteManagement 2>/dev/null | head -20 || true
 
       - name: noVNC bridge
         run: |
